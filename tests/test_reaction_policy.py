@@ -72,6 +72,22 @@ class TestDedupGuard:
         assert '"inter-session messages"' in SKILL
 
 
+class TestPluginMonitorIsTheConnection:
+    def test_connect_goes_through_connect_py(self):
+        """Plugin mode: the connection is the plugin monitor CC armed; the
+        skill only names it (in place) via connect.py."""
+        assert "connect.py" in SKILL
+
+    def test_no_persistent_monitor_option(self):
+        """Monitor() has no `persistent` parameter any more (CC >= 2.1.271
+        caps every tool-armed watch at 30 minutes)."""
+        assert "persistent=true" not in SKILL
+        assert "persistent: true" not in SKILL
+
+    def test_rename_is_in_place(self):
+        assert "TaskStop" not in SKILL.split("## rename")[1].split("##")[0]
+
+
 class TestNameValidation:
     def test_ascii_regex_in_skill(self):
         assert "[a-z0-9]" in SKILL

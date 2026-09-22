@@ -12,7 +12,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "skills" / "inter-session" / "bin" / "auto_start.py"
 ALWAYS = "always"
-LAZY = "on-skill-invoke:inter-session"
+LAZY = "on-skill-invoke:inter-session:inter-session"
 
 
 @pytest.fixture

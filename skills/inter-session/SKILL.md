@@ -108,82 +108,99 @@ When the user invokes `/inter-session [args]`, parse `args` to dispatch:
 
 | User input                                    | Action                                                            |
 | :-------------------------------------------- | :---------------------------------------------------------------- |
-| `/inter-session [connect]` (no name)          | Connect; auto-named (see connect section).                        |
+| `/inter-session [connect]` (no name)          | Reuse this session's remembered name (propose one only if none). |
 | `/inter-session connect <name>`               | Connect with the given ASCII name.                                |
 | `/inter-session install-deps`                 | Install runtime deps (websockets, psutil) with user confirmation. |
 | `/inter-session list`                         | Show connected sessions.                                          |
 | `/inter-session send <name-or-prefix> <text>` | Send to one peer.                                                 |
 | `/inter-session broadcast <text>`             | Send to all other peers (≤ 256 KB).                               |
-| `/inter-session rename <new-name>`            | Disconnect and reconnect with the new name.                       |
+| `/inter-session rename <new-name>`            | Rename the running listener in place (same as `connect <new>`).   |
 | `/inter-session status`                       | Show this session's connection state.                             |
-| `/inter-session disconnect`                   | TaskStop the running monitor.                                     |
+| `/inter-session disconnect`                   | Stop the listener process.                                        |
 | `/inter-session auto-start [on\|off\|status]` | Toggle plugin auto-start (edits `monitors.json` `when` field).    |
 
-## connect — start the monitor
+## connect — name this session on the bus
 
-Skip pre-checks. Pick a name, call `Monitor()`, done. If a monitor is
-already running for this session, `client.py`'s flock catches it and
-the new spawn exits cleanly with `[inter-session] another monitor for
-this session is already running`, which the LLM surfaces via the Error
-notifications path below. The typical case (first invocation) is a
-straight spawn — no upfront Bash round-trip, fastest connect.
+In plugin mode the connection is the **plugin monitor**: Claude Code arms
+`monitors/monitors.json` (`python3 <bin>/client.py`, no `--name`) the
+first time this skill is dispatched in a session and keeps it for the
+session's lifetime — no 30-minute expiry, nothing to re-arm. It comes up
+under the name persisted for this Claude Code session (first time: a
+cwd-derived name). The skill's only job is to give it the right name,
+**in place**. Skip pre-checks; `connect.py` handles every state.
 
-Works the same whether the skill is installed as part of the plugin
-(`/inter-session:inter-session`) or standalone (`/inter-session`,
-`~/.claude/skills/inter-session/SKILL.md`).
-
-1. **Pick a name**:
-   - If the user supplied one as `connect <name>`, validate
-     `^[a-z0-9][a-z0-9-]{0,39}$`. Invalid → tell the user and stop.
-   - If not, propose 1–3 hyphenated lowercase words from cwd basename +
-     obvious recent-conversation theme (e.g., `auth-refactor`,
-     `payments-debug`). One sentence in your reply: "Connecting as
-     `<name>`…".
-2. **Start the monitor**:
+1. **Name given** (`connect <name>`): validate `^[a-z0-9][a-z0-9-]{0,39}$`
+   (invalid → tell the user and stop), then
    ```
-   Monitor(
-     command="python3 <bin>/client.py --name <name>",
-     description="inter-session messages",
-     persistent=true,
-     timeout_ms=3600000
-   )
+   Bash("python3 <bin>/connect.py --name <name>")
    ```
-   Don't pass `--port` or `--idle-shutdown-minutes`. `client.py` resolves
-   them with this precedence (highest first):
-   1. CLI arg (wins if passed)
-   2. `CLAUDE_PLUGIN_OPTION_PORT` / `CLAUDE_PLUGIN_OPTION_IDLE_SHUTDOWN_MINUTES`
-      — CC injects these from the plugin's `userConfig` (plugin install
-      only; standalone-skill installs have no userConfig)
-   3. `INTER_SESSION_PORT` / `INTER_SESSION_IDLE_MINUTES` (manual override)
-   4. Defaults: `9473`, `10` minutes
+   **No name given** (`/inter-session` or bare `connect`): never invent
+   one first — the session may already have a remembered name:
+   ```
+   Bash("python3 <bin>/connect.py")
+   ```
+   It reuses the name remembered for this CC session, else the running
+   listener's current name. Only if it exits `2` saying nothing is
+   remembered, propose 1–3 hyphenated lowercase words from cwd basename +
+   obvious recent-conversation theme (e.g., `auth-refactor`,
+   `payments-debug`), say "Connecting as `<name>`…", and run it again
+   with `--name <name>`.
+2. **Act on the exit code.** `connect.py` saves the name for this CC
+   session, waits up to 5 s for a monitor that is still arming, and
+   renames a running listener without restarting it:
+   - `0` — stdout says `connected as '<name>'` or `renamed '<old>' ->
+     '<name>'`. Report the name; done.
+   - `1` — rejected, stderr says why (usually `name_taken`: another live
+     session owns that name). Pick another name or ask the user.
+   - `3` — name saved, but no listener is running in this session. Arm
+     the manual monitor below; it picks the saved name up.
 
-   Passing them as CLI args silently nullifies the user's plugin config,
-   so leave them off. Use plain `python3` — `client.py` re-execs under
-   the project venv automatically once `install-deps` has created it.
+### Manual monitor — fallback only
 
-   Each stdout line is a peer message — apply the Reaction policy above.
+Use this **only** when `connect.py` exits `3`: a standalone-skill install
+(no plugin, so no plugin monitor), or the plugin monitor was stopped
+earlier in this session (Claude Code arms it once per session and will
+not re-arm it). The name is already saved, so pass **no `--name`** — the
+listener reads the saved name, and a later `connect <new>` must not be
+undone when this monitor is re-armed:
 
-3. **If the spawn returns
-   `[inter-session] another monitor for this session is already running — name='<existing>', listener_pid=<pid>, session_id=<id>; exiting`**:
-   the session was already connected. The error line embeds the existing
-   connection's name and listener_pid — parse them directly, no need
-   for a follow-up `list.py --self`.
-   - **User did NOT supply a name** (typed just `/inter-session:inter-session`
-     or `connect`), or **supplied the same name** (`connect <existing>`):
-     surface "Connected as `<existing>`." and stop.
-   - **User supplied a different name** (`connect <new>` where
-     `<new>` ≠ `<existing>`): treat it as a rename. Stop the existing
-     monitor (try `TaskList()` → `TaskStop(<id>)` first; if no matching
-     task is in the list, fall back to `Bash("kill <listener_pid>")`
-     using the pid from the error line), wait ~1.5s for the ppid-lock
-     to release, then re-run the `Monitor()` from step 2 with `<new>`.
-     Reply with "Renamed `<existing>` → `<new>`."
+```
+Monitor(
+  command="python3 <bin>/client.py",
+  description="inter-session messages",
+  timeout_ms=1800000
+)
+```
+
+Claude Code caps tool-armed monitors at 30 minutes. When the expiry
+notice arrives, re-arm with the same call if the bus is still needed.
+Don't pass `--port` or `--idle-shutdown-minutes`. `client.py` resolves
+them with this precedence (highest first):
+1. CLI arg (wins if passed)
+2. `CLAUDE_PLUGIN_OPTION_PORT` / `CLAUDE_PLUGIN_OPTION_IDLE_SHUTDOWN_MINUTES`
+   — CC injects these from the plugin's `userConfig` (plugin install
+   only; standalone-skill installs have no userConfig)
+3. `INTER_SESSION_PORT` / `INTER_SESSION_IDLE_MINUTES` (manual override)
+4. Defaults: `9473`, `10` minutes
+
+Passing them as CLI args silently nullifies the user's plugin config,
+so leave them off. Use plain `python3` — `client.py` re-execs under
+the project venv automatically once `install-deps` has created it.
+
+Each stdout line of the monitor is a peer message — apply the Reaction
+policy above.
+
+**If a monitor prints
+`[inter-session] another monitor for this session is already running — name='<existing>', listener_pid=<pid>, session_id=<id>; exiting`**:
+a listener already exists (the plugin monitor arrived after all). The
+line carries its name — surface "Connected as `<existing>`", and if the
+user wanted a different name run `connect.py --name <new>` to rename it
+in place.
 
 **On `[inter-session] name '…' taken; using '…-2'`**: informational only —
-the client auto-retried with the suggested suffix. The connection succeeded
-under the new name. No action needed; just tell the user the assigned name
-in your reply (e.g., "Connected as `inter-session-dev-2` — `inter-session-dev`
-was already taken").
+the listener auto-retried with the suggested suffix and connected under
+the new name. Tell the user the assigned name (e.g., "Connected as
+`inter-session-dev-2` — `inter-session-dev` was already taken").
 
 **On `[inter-session] name '…' taken after N retries`**: the auto-retry budget
 is exhausted (very rare; means many sessions in the same cwd). Tell the user
@@ -248,16 +265,19 @@ Quote `<text>` carefully — single-quote it and escape single quotes via
 `'\''`. If the user's text contains backticks or `$()`, single-quoting
 preserves them.
 
-## rename — disconnect + reconnect
+## rename — in place
 
-Rename = disconnect + reconnect. Run:
+`/inter-session rename <new>` is `connect <new>`:
 
 ```
-TaskStop(<monitor-task-id>)
-Monitor(command="python3 <bin>/client.py --name <new-name>", ...)
+Bash("python3 <bin>/connect.py --name <new-name>")
 ```
 
-Find the monitor-task-id via `TaskList()`.
+The listener process is untouched; the server renames it and the name
+is persisted for this CC session. Reply "Renamed `<old>` → `<new>`" from
+the script's stdout (exit `1` = rejected, e.g. `name_taken`). Within ~15 s
+the listener notices the new persisted name on its keepalive tick and
+prints `[inter-session] renamed '<old>' -> '<new>'` — informational only.
 
 ## status
 
@@ -265,8 +285,11 @@ Find the monitor-task-id via `TaskList()`.
 
 ## disconnect
 
-Call `TaskList()`, find the task whose description is `"inter-session messages"`,
-then `TaskStop(<id>)`.
+`Bash("python3 <bin>/list.py --self")` prints `listener_pid=<pid>`; then
+`Bash("kill <pid>")`. For a manually armed monitor, `TaskList()` → the
+task described `"inter-session messages"` → `TaskStop(<id>)` also works.
+Claude Code arms the plugin monitor once per session, so reconnecting
+later in the same session goes through the manual fallback in connect.
 
 ## auto-start — toggle plugin auto-start mode
 
@@ -283,9 +306,10 @@ surface this to the user after running.
 | `/inter-session auto-start off`         | `python3 <bin>/auto_start.py --off`               |
 
 `on` = `when: "always"` (start at every session open).
-`off` = `when: "on-skill-invoke:inter-session"` (lazy: starts when the
-user first invokes any `/inter-session` command in a session). The
-default for fresh installs is `off` (lazy).
+`off` = `when: "on-skill-invoke:inter-session:inter-session"` (lazy:
+starts when this skill is first invoked in a session). The default for
+fresh installs is `off` (lazy). The trigger names the plugin-namespaced
+skill on purpose: CC matches the invoked command's own name.
 
 ## Truncated messages
 

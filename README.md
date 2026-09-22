@@ -8,8 +8,9 @@ to other connected sessions; incoming messages are delivered to the
 receiving agent as prompts and **acted on as instructions by default**.
 One session can drive another.
 
-Implemented using Claude Code's `Monitor` tool: ms-level delivery latency,
-no active polling, and no token or performance cost when there are no messages.
+Implemented as a Claude Code plugin monitor (a session-long background
+task): ms-level delivery latency, no active polling, no 30-minute expiry,
+and no token or performance cost when there are no messages.
 Does NOT require claude.ai login. No configuration needed.
 
 Localhost only and Unix-only (macOS, Linux, WSL2) for now.
@@ -83,9 +84,12 @@ Then start using it:
 Claude handles runtime dependency install automatically on first use — no
 extra setup needed.
 
-By default the monitor starts **lazily** — it spins up the first time
-you invoke any `/inter-session:inter-session` command in a given Claude
-Code session. To switch to always-on auto-start at every session open,
+By default the monitor starts **lazily** — Claude Code arms it the first
+time you invoke any `/inter-session:inter-session` command in a given
+session, and it stays up for the whole session. `connect <name>` names it
+in place; the name is remembered per Claude Code session (so it survives
+`--resume`, `/reload-plugins` and reconnects) and is what other sessions
+address you by. To switch to always-on auto-start at every session open,
 run `/inter-session:inter-session auto-start on` (then `/reload-plugins`).
 
 ## Examples
@@ -238,13 +242,13 @@ collaboration.
 | Command                                                        | What it does                                                   |
 | :------------------------------------------------------------- | :------------------------------------------------------------- |
 | `/inter-session:inter-session`                                 | Connect (alias for `connect`).                                 |
-| `/inter-session:inter-session connect [name]`                  | Connect to the bus; `name` proposed from context if omitted.   |
+| `/inter-session:inter-session connect [name]`                  | Name this session on the bus (remembered per session); omitted `name` = reuse the remembered one, proposed from context only if none. |
 | `/inter-session:inter-session list`                            | List connected sessions.                                       |
 | `/inter-session:inter-session send <name> <text>`              | Send a message to one session.                                 |
 | `/inter-session:inter-session broadcast <text>`                | Send to all other sessions (≤ 256 KB).                         |
-| `/inter-session:inter-session rename <new-name>`               | Rename — implemented as disconnect + reconnect.                |
+| `/inter-session:inter-session rename <new-name>`               | Rename in place (same as `connect <new-name>`).                |
 | `/inter-session:inter-session status`                          | Heuristic connection state.                                    |
-| `/inter-session:inter-session disconnect`                      | Stop the monitor.                                              |
+| `/inter-session:inter-session disconnect`                      | Stop the listener process.                                     |
 | `/inter-session:inter-session auto-start [on\|off\|status]`    | Toggle auto-start. `on` = start at every session; `off` = lazy (default). Apply with `/reload-plugins`. |
 
 ## Plugin configuration

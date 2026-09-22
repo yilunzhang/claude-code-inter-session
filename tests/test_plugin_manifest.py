@@ -44,16 +44,20 @@ class TestMonitorsJson:
         m = monitors[0]
         assert m["name"] == "inter-session-client"
         assert m["description"] == "inter-session messages"
-        assert m["when"] in ("always", "on-skill-invoke:inter-session")
+        assert m["when"] in ("always", "on-skill-invoke:inter-session:inter-session")
         assert "${CLAUDE_PLUGIN_ROOT}/skills/inter-session/bin/client.py" in m["command"]
 
-    def test_default_when_is_lazy(self):
-        """The default ships as 'on-skill-invoke:inter-session' — sessions
-        that never use the bus pay nothing. Users who want always-on can
-        flip with `/inter-session auto-start on`.
+    def test_default_when_is_lazy_and_namespaced(self):
+        """The default ships lazy — sessions that never use the bus pay
+        nothing. The skill name in the trigger MUST be the plugin-namespaced
+        one: CC emits the invoked command's own name, and a plugin skill is
+        dispatched as `inter-session:inter-session`, so the bare
+        `on-skill-invoke:inter-session` never matched and the plugin monitor
+        never armed. Users who want always-on flip with
+        `/inter-session auto-start on`.
         """
         m = json.loads((REPO / "monitors" / "monitors.json").read_text())[0]
-        assert m["when"] == "on-skill-invoke:inter-session"
+        assert m["when"] == "on-skill-invoke:inter-session:inter-session"
 
     def test_command_works_in_plugin_dir_mode(self):
         """`--plugin-dir` mode does NOT run the userConfig prompt, so the
@@ -117,6 +121,10 @@ class TestBinScriptsExist:
 
     def test_auto_start_py(self):
         assert (BIN_DIR / "auto_start.py").is_file()
+
+    def test_connect_py(self):
+        """In-place connect/rename against the running plugin monitor."""
+        assert (BIN_DIR / "connect.py").is_file()
 
     def test_no_bin_at_repo_root(self):
         """bin/ moved into the skill dir; old top-level location is gone."""

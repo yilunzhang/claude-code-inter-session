@@ -24,18 +24,21 @@ Two install modes, **both supported and tested**:
   defaults via `INTER_SESSION_PORT` / `INTER_SESSION_IDLE_MINUTES` env
   vars if needed.
 
-The skill content (`skills/inter-session/SKILL.md`) is install-mode
-agnostic: the connect step has **no upfront dedup check**. It picks a
-name and calls `Monitor()` directly. If a monitor is already running
-for this CC session, `bin/client.py`'s ppid-flock catches the duplicate
-and the new spawn exits with `[inter-session] another monitor for this
-session is already running`, which the LLM surfaces via the Error
-notifications path. Skipping the pre-check optimizes the common case
-(not connected yet → straight spawn, ~50-100ms faster) and lets the
-flock be the single source of truth for race-safety. Don't add a
-`list.py --self` or `TaskList()` pre-check back into the connect step
-— that was tried and reverted because the optimization paid more in
-the common case than it saved in the edge case.
+In plugin mode **the connection is the plugin monitor**: CC arms
+`monitors/monitors.json` (`client.py`, no `--name`) as a session-long
+task the first time the skill is dispatched, with no 30-minute cap
+(that cap applies only to monitors the model arms with the `Monitor`
+tool, CC ≥ 2.1.271). The skill never restarts it; `/inter-session
+connect <name>` runs `bin/connect.py`, which persists the name for this
+CC session and renames the running listener in place through the
+server's `rename` op. `rename` is the same call. The `Monitor()` call in
+SKILL.md is a fallback only (standalone-skill install, or a plugin
+monitor that was stopped in this session — CC arms each plugin monitor
+once per session and never re-arms it). Don't add a `list.py --self` or
+`TaskList()` pre-check back into the connect step: `connect.py` already
+handles "no listener yet / listener under another name / same name",
+and the client's ppid-flock is the single source of truth for duplicate
+monitors.
 
 Layout follows the conventional `skills/<name>/SKILL.md` auto-discovery
 pattern that the current CC plugin schema requires (`"skills": ["./"]`
@@ -43,10 +46,14 @@ is rejected with "Path escapes plugin directory"). **`bin/` lives
 inside the skill dir** (`skills/inter-session/bin/`). The plugin's
 monitor `when` defaults to `on-skill-invoke:inter-session` (lazy);
 `bin/auto_start.py` flips it to `always` when the user runs
-`/inter-session auto-start on`. Empirically `on-skill-invoke` may not
-reliably auto-spawn a working monitor in current CC versions, so the
-LLM's `Monitor()` call in the skill is what actually establishes the
-connection most of the time.
+`/inter-session auto-start on`. **The trigger must name the
+plugin-namespaced skill, `on-skill-invoke:inter-session:inter-session`**:
+CC matches the invoked command's own name, and a marketplace plugin's
+skill is dispatched as `<plugin>:<skill>`. The bare
+`on-skill-invoke:inter-session` never matched, which is why earlier
+versions appeared to "not reliably auto-spawn" — the model's manual
+`Monitor()` was doing all the work. Regression test:
+`test_plugin_manifest.py::test_default_when_is_lazy_and_namespaced`.
 
 When CLAUDE.md and other docs reference `bin/<script>.py` as an
 abbreviated label, the actual path is
@@ -61,7 +68,7 @@ Makefile bootstraps it on first use (uv preferred, stdlib `venv` as
 fallback). System Python is never touched.
 
 ```bash
-make test                                    # full suite (~49 s, 197 tests)
+make test                                    # full suite (~2 min, 246 tests)
 make test-fast                               # skip subprocess-spawning tests
 make clean                                   # remove .venv
 ```
@@ -133,6 +140,56 @@ or the SKILL.md `Monitor` command** — they silently nullify the
 user's plugin config. Regression test:
 `test_plugin_manifest.py::test_command_does_not_hardcode_userconfig_args`.
 
+### Per-CC-session name persistence + in-place rename
+
+The plugin monitor starts with no `--name`, and several sessions often
+share one cwd, so a cwd-derived name (`csr`, `csr-2`, …) is not
+addressable. `client.py` resolves its *base* name on every connect
+attempt and on every keepalive tick as **`<data_dir>/names/<cc_session_id>`
+> explicit `--name` > cwd basename** (`client.resolve_startup_name`).
+`--name` only *seeds* the persisted file when nothing is persisted yet
+(`main()`), so a re-armed fallback monitor can't undo a later rename.
+The CC session id comes from `CLAUDE_CODE_SESSION_ID` (CC exports it to
+every child, plugin monitors included) with `~/.claude/sessions/<cc-pid>.json`
+as fallback (`shared.resolve_cc_session_id`). Only explicit names are
+persisted (`--name`, `connect.py --name`, or a bare `connect.py` adopting
+the live name); the listener never persists its own auto-name, so suffix
+drift (`-2`, `-2-2`) can't compound. While the base is unchanged the client keeps its *accepted*
+alias (`alpha-2`) across reconnects, so two same-based sessions can't
+swap names after a server restart.
+
+**The listener is the single writer of its `.session` file, and it
+reconciles against persisted *requests*, not name strings.**
+`bin/connect.py` (role=control) persists the wanted name *first*, waits
+up to `--wait` seconds for a monitor that is still arming, then always
+sends `rename` through the server (a same-name rename is a no-op there;
+the registry is authoritative, never the `.session` cache). If the server
+rejects it, the rollback re-persists the name the listener holds right
+now — the `assigned_name` from the control welcome, possibly an alias like
+`alpha-2` — never the `.session` cache (which can still show a name an
+earlier rename replaced) and never a fresh request for the base (a claim
+on a name another session may hold). Without `--name` it reuses the
+remembered name, else the live one, so a bare `connect` never renames. It
+never touches `.session`. Every connect.py call replaces the file, and
+`shared.read_persisted_name_with_token` returns the content together with
+a token for that write (inode + mtime_ns, read from the same fd as the
+content). The client remembers the token its accepted name answers
+(`_acked_token`). On every keepalive tick it re-resolves: an unchanged
+token keeps the accepted alias (`alpha-2` survives a server restart, so
+two same-based sessions never swap); a new token sends `rename` for the
+base name **even if it equals the name held locally** (a controller may
+have died between persisting and its RPC; local equality proves nothing
+about the registry). The `renamed` reply updates the in-memory name,
+rewrites `.session` and prints `[inter-session] renamed 'old' -> 'new'`;
+a `name_taken` reply acknowledges that token so the request is not
+retried every tick, while a new request — same string or not — is tried
+again. At most one reconcile is outstanding (`_reconcile_request`;
+`_NO_INFLIGHT` sentinel, since `None` is a real token), so a delayed
+reply can't acknowledge a later request; the disconnect clears it. So registry, persisted name and status file converge within
+`PING_INTERVAL_S` (test override `INTER_SESSION_PING_INTERVAL_S`), and
+there is no read–modify–write race on `.session` between two processes.
+No server or protocol change was needed.
+
 ### Roles: agent vs control
 
 `role=agent` (client.py, long-lived) appears in `list` and receives
@@ -193,6 +250,12 @@ prose so prose edits can't accidentally drop a guardrail.
   `TaskList()`-derived monitor task IDs.
 - **Don't use `${user_config.*}` substitution in `monitors.json`** —
   see invariant above.
+- **Don't put the bare skill name in the monitor's `when`.** It must be
+  `on-skill-invoke:inter-session:inter-session` (plugin-namespaced); the
+  bare form silently never arms the monitor.
+- **Don't restart the listener to rename it.** Use `connect.py --name`
+  (in place); a restarted plugin monitor is not re-armed by CC in the
+  same session.
 - **Don't weaken the SKILL.md description** ("pushy" multi-trigger
   framing is intentional to combat undertriggering — skill-creator
   best practice).

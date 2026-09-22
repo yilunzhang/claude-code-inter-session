@@ -4,7 +4,7 @@
 
 同一台机器上 Claude Code 会话之间的 agent-to-agent 消息传递。每个 Claude Code 会话连接到本地 WebSocket 总线，可以向其他已连接的会话发送消息；接收方会话把收到的消息当作 prompt，**默认按指令执行**。一个会话可以驱动另一个会话。
 
-基于 Claude Code 的 `Monitor` 工具实现：毫秒级送达延迟，无主动轮询，没有消息时零 token 成本、零性能开销。不需要登陆 claude.ai 账号。无需任何配置。
+以 Claude Code 插件 monitor（会话级常驻后台任务）实现：毫秒级送达延迟，无主动轮询，没有 30 分钟到期，没有消息时零 token 成本、零性能开销。不需要登陆 claude.ai 账号。无需任何配置。
 
 仅本地(localhost)，目前仅支持 Unix(macOS、Linux、WSL2)。
 
@@ -54,7 +54,7 @@ Claude Code 本身已有两种并发机制:[subagent](https://code.claude.com/do
 
 Claude 会在第一次使用时自动处理运行时依赖安装 —— 无需额外设置。
 
-monitor 默认**懒启动** —— 仅在你于某个 Claude Code 会话中第一次调用 `/inter-session:inter-session` 命令时启动。如果想改成每次会话打开时都自动连接，运行 `/inter-session:inter-session auto-start on`(然后 `/reload-plugins`)。
+monitor 默认**懒启动** —— 你在某个 Claude Code 会话中第一次调用 `/inter-session:inter-session` 命令时由 Claude Code 拉起，之后整个会话期间常驻。`connect <name>` 就地给它命名；名字按 Claude Code 会话记住（`--resume`、`/reload-plugins`、重连后都保持），其他会话就用这个名字找你。如果想改成每次会话打开时都自动连接，运行 `/inter-session:inter-session auto-start on`(然后 `/reload-plugins`)。
 
 ## 示例
 
@@ -180,13 +180,13 @@ blue → "tracked in PATCH_LOG.md (24 entries). all classes hardened.
 | 命令                                                        | 作用                                                                                                |
 | :---------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
 | `/inter-session:inter-session`                              | 连接(等同于 `connect`)。                                                                          |
-| `/inter-session:inter-session connect [name]`               | 连接到总线；省略 `name` 时由 Claude 根据上下文提议。                                                |
+| `/inter-session:inter-session connect [name]`               | 给本会话在总线上命名（按会话记住）；省略 `name` = 沿用记住的名字，没有时才由 Claude 根据上下文提议。 |
 | `/inter-session:inter-session list`                         | 列出已连接的会话。                                                                                  |
 | `/inter-session:inter-session send <name> <text>`           | 向某一个会话发送消息。                                                                              |
 | `/inter-session:inter-session broadcast <text>`             | 向所有其他会话广播(≤ 256 KB)。                                                                    |
-| `/inter-session:inter-session rename <new-name>`            | 改名 —— 实现为断开 + 重连。                                                                         |
+| `/inter-session:inter-session rename <new-name>`            | 就地改名（等同于 `connect <new-name>`）。                                                           |
 | `/inter-session:inter-session status`                       | 启发式连接状态。                                                                                    |
-| `/inter-session:inter-session disconnect`                   | 停止 monitor。                                                                                      |
+| `/inter-session:inter-session disconnect`                   | 停止监听进程。                                                                                      |
 | `/inter-session:inter-session auto-start [on\|off\|status]` | 切换 auto-start。`on` = 每次会话启动时连接；`off` = 懒启动(默认)。改动后用 `/reload-plugins` 应用。 |
 
 ## 插件配置

@@ -26,7 +26,16 @@ BROADCAST_TEXT_CAP = 256 * 1024
 # still gets the messages.log path for full content.
 STDOUT_CAP = 400
 MAX_HOPS = 4
-PING_INTERVAL_S = 15
+def _env_float(key: str, default: float) -> float:
+    try:
+        return float(os.environ[key])
+    except (KeyError, ValueError):
+        return default
+
+
+# Keepalive cadence; also the name-reconcile cadence in client.py.
+# INTER_SESSION_PING_INTERVAL_S is a test/debug override only.
+PING_INTERVAL_S = _env_float("INTER_SESSION_PING_INTERVAL_S", 15)
 PONG_TIMEOUT_S = 30
 RECONNECT_BACKOFF_MIN_S = 0.25
 RECONNECT_BACKOFF_MAX_S = 4.0
@@ -35,6 +44,9 @@ ELECTION_BIND_RETRIES = 8
 BROADCAST_RATE_LIMIT_PER_MIN = 60
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+# Claude Code session ids are UUIDs; the pattern is deliberately a little
+# wider but stays filename-safe because the id names a file under names/.
+CC_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 LABEL_MAX_CP = 60
 
@@ -109,6 +121,110 @@ def client_lock_path(ppid: int) -> Path:
 
 def client_session_path(ppid: int) -> Path:
     return clients_dir() / f"{ppid}.session"
+
+
+def names_dir() -> Path:
+    """One small file per Claude Code session: the bus name it asked for."""
+    return data_dir() / "names"
+
+
+def persisted_name_path(cc_session_id: str) -> Path:
+    if not isinstance(cc_session_id, str) or not CC_SESSION_ID_RE.match(cc_session_id):
+        raise ValueError(f"unsafe Claude Code session id {cc_session_id!r}")
+    return names_dir() / cc_session_id
+
+
+def read_persisted_name_with_token(cc_session_id: str) -> tuple[str, tuple | None]:
+    """(name, request token) persisted for this CC session. The token
+    identifies the *write* (inode + mtime_ns of the file, taken from the
+    same fd the content was read from, so they can't disagree): every
+    connect.py call replaces the file, so a repeated request for the same
+    string is still a new request. ('', None) when missing/unreadable/
+    invalid."""
+    try:
+        path = persisted_name_path(cc_session_id)
+    except ValueError:
+        return "", None
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return "", None
+    try:
+        st = os.fstat(fd)
+        name = os.read(fd, 4096).decode("utf-8", "replace").strip()
+    except OSError:
+        return "", None
+    finally:
+        os.close(fd)
+    if not validate_name(name):
+        return "", None
+    return name, (st.st_ino, st.st_mtime_ns)
+
+
+def read_persisted_name(cc_session_id: str) -> str:
+    """Name persisted for this CC session, or '' (missing, unreadable, or
+    not a valid name)."""
+    return read_persisted_name_with_token(cc_session_id)[0]
+
+
+def write_persisted_name(cc_session_id: str, name: str) -> None:
+    """Atomically persist `name` for this CC session (0600). Raises
+    ValueError on an invalid name or session id."""
+    if not validate_name(name):
+        raise ValueError(f"invalid name {name!r}")
+    path = persisted_name_path(cc_session_id)
+    secure_dir(names_dir())
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (name + "\n").encode("utf-8"))
+        os.fsync(fd)
+        os.close(fd)
+        os.replace(tmp, str(path))
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cc_sessions_dir() -> Path:
+    """Claude Code's own per-session registry (`<pid>.json`, keyed by the
+    main process pid)."""
+    return Path.home() / ".claude" / "sessions"
+
+
+def resolve_cc_session_id() -> str:
+    """Id of the Claude Code session this process belongs to. Never empty:
+    it keys the persisted-name file that connect.py (a sibling process)
+    and the listener use to talk, so both must always compute the same key.
+
+    1. `CLAUDE_CODE_SESSION_ID` — CC exports it to every child it spawns
+       (Bash-tool subshells, hooks, plugin monitors). Stable across
+       `--resume` and /reload-plugins.
+    2. `~/.claude/sessions/<cc-pid>.json` → `sessionId`, where cc-pid is the
+       same CC main-process pid the listener key resolves to.
+    3. `pid-<listener key>` — non-CC harnesses. Same key on both sides for
+       the life of that process; not stable across restarts.
+    """
+    env = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if env and CC_SESSION_ID_RE.match(env):
+        return env
+    pid = resolve_listener_key()
+    try:
+        data = json.loads((cc_sessions_dir() / f"{pid}.json").read_text())
+        sid = data.get("sessionId", "") if isinstance(data, dict) else ""
+        if isinstance(sid, str) and CC_SESSION_ID_RE.match(sid):
+            return sid
+    except (OSError, ValueError):
+        pass
+    return f"pid-{pid}"
 
 
 def validate_name(s: str) -> bool:

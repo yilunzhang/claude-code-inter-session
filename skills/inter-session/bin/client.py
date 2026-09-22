@@ -41,6 +41,10 @@ from bin import shared, spawn
 
 log = logging.getLogger("inter-session.client")
 
+# "No reconcile rename in flight". A real token may be None (explicit/cwd
+# name, no persisted file), so the sentinel must be a distinct object.
+_NO_INFLIGHT = object()
+
 
 def _print_line(line: str) -> None:
     """Emit a single notification line to stdout, flushed."""
@@ -154,6 +158,30 @@ def _read_existing_session_state(ppid: int) -> Optional[dict]:
         return None
 
 
+def resolve_request(explicit: str, cc_session_id: str, cwd: str = "") -> tuple[str, str, tuple | None]:
+    """(base name, source, request token) for this listener. Precedence:
+      name persisted for this CC session  >  explicit --name  >  cwd basename.
+    An explicit --name only seeds the persisted file when nothing is
+    persisted yet (main()); afterwards the file is authoritative, so an
+    in-place rename by connect.py is not undone by the --name the process
+    (or a re-armed fallback monitor) started with.
+    source is 'persisted' | 'explicit' | 'cwd' | '' (no name derivable).
+    token identifies the persisted *request* (None for explicit/cwd)."""
+    if cc_session_id:
+        persisted, token = shared.read_persisted_name_with_token(cc_session_id)
+        if persisted:
+            return persisted, "persisted", token
+    if explicit:
+        return explicit, "explicit", None
+    auto = shared.auto_name_from_cwd(cwd)
+    return (auto, "cwd", None) if auto else ("", "", None)
+
+
+def resolve_startup_name(explicit: str, cc_session_id: str, cwd: str = "") -> tuple[str, str]:
+    name, source, _ = resolve_request(explicit, cc_session_id, cwd)
+    return name, source
+
+
 class Client:
     def __init__(
         self,
@@ -165,10 +193,27 @@ class Client:
         ppid: Optional[int] = None,
         verbose: bool = False,
         max_collision_retries: int = 3,
+        cc_session_id: str = "",
     ):
         self.port = port
         self.host = host
+        # `name` is the explicit --name (may be ''); the name actually used
+        # for each connect is resolved in _next_name() so an in-place rename
+        # (connect.py rewrites the persisted name) survives a reconnect.
+        self.explicit_name = name
+        self.cc_session_id = cc_session_id
         self.name = name
+        self._retry_name: Optional[str] = None
+        # Name the server accepted (may carry a collision suffix) and the
+        # persisted *request* token it answers. While no new request has
+        # been persisted, reconnects and reconcile ticks keep the accepted
+        # alias — so two same-based sessions can't swap `alpha`/`alpha-2`
+        # after a server restart — and a request the server rejected is
+        # not retried until a new one is written (same string or not).
+        self._accepted = ""
+        self._acked_token: object = None
+        self._hello_token: object = None
+        self._inflight_token: object = _NO_INFLIGHT
         self.label = label
         self.idle_shutdown_minutes = idle_shutdown_minutes
         self.ppid = ppid if ppid is not None else _resolve_ppid()
@@ -180,6 +225,58 @@ class Client:
         self._max_collision_retries = max_collision_retries
         self._collision_retries = 0
         self._connect_task: Optional[asyncio.Task] = None
+
+    def _want(self) -> tuple[str, object]:
+        """(name to hold, request token). The accepted alias while the
+        acknowledged request is still the current one; otherwise the base
+        name of the new request."""
+        base, _, token = resolve_request(self.explicit_name, self.cc_session_id, os.getcwd())
+        if self._accepted and token == self._acked_token:
+            return self._accepted, token
+        return base, token
+
+    def _next_name(self) -> str:
+        """Name to present in the next hello. A pending collision retry
+        wins once (its request token is the one resolved before)."""
+        if self._retry_name:
+            name, self._retry_name = self._retry_name, None
+            return name
+        name, self._hello_token = self._want()
+        return name
+
+    def _accept_name(self, name: str, token: object) -> None:
+        self.name = name
+        self._accepted = name
+        self._acked_token = token
+
+    def _reconcile_request(self) -> Optional[str]:
+        """Name to send as a `rename` on this keepalive tick, or None.
+        At most one reconcile is outstanding: a reply must be matched to
+        the request it answers, so a second request waits for the first
+        reply (or the disconnect, which clears it). A not-yet-acknowledged
+        request is sent even when it names what we already hold — local
+        equality says nothing about the registry (connect.py may have died
+        between persisting and its RPC)."""
+        if self._inflight_token is not _NO_INFLIGHT:
+            return None
+        want, token = self._want()
+        if want and (token != self._acked_token or want != self.name):
+            self._inflight_token = token
+            return want
+        return None
+
+    def _state(self, token: str) -> dict:
+        return {
+            "session_id": self.session_id,
+            "name": self.name,
+            "label": self.label,
+            "token": token,
+            "nonce": self.nonce,
+            "listener_pid": os.getpid(),
+            "host": self.host,
+            "port": self.port,
+            "created_at": datetime.now(tz=timezone.utc).isoformat(),
+        }
 
     def stop(self) -> None:
         self._stop.set()
@@ -258,6 +355,7 @@ class Client:
             self._stop.set()
             return
         token = shared.ensure_token(shared.token_path())
+        self.name = self._next_name()
         async with websockets.connect(
             f"ws://{self.host}:{self.port}/",
             max_size=shared.WS_FRAME_CAP,
@@ -287,6 +385,7 @@ class Client:
                         new_name = candidates[0]
                         old_name = self.name
                         self.name = new_name
+                        self._retry_name = new_name
                         self._collision_retries += 1
                         _print_line(
                             f"[inter-session] name {old_name!r} taken; "
@@ -307,18 +406,9 @@ class Client:
             if welcome.get("op") != "welcome":
                 _print_line(f"[inter-session] unexpected hello response: {welcome}")
                 return
-
-            _write_session_state(self.ppid, {
-                "session_id": self.session_id,
-                "name": self.name,
-                "label": self.label,
-                "token": token,
-                "nonce": self.nonce,
-                "listener_pid": os.getpid(),
-                "host": self.host,
-                "port": self.port,
-                "created_at": datetime.now(tz=timezone.utc).isoformat(),
-            })
+            self._collision_retries = 0
+            self._accept_name(self.name, self._hello_token)
+            _write_session_state(self.ppid, self._state(token))
 
             ping_task = asyncio.create_task(self._ping_loop(ws))
             try:
@@ -335,6 +425,28 @@ class Client:
                         truncated, was_truncated, full_len = shared.truncate_for_stdout(sanitized)
                         if was_truncated:
                             _print_line(_format_truncation_pointer(payload.get("msg_id", ""), full_len))
+                    elif op == "renamed" and payload.get("session_id") in (None, self.session_id):
+                        # Reply to our own reconcile rename (see _ping_loop):
+                        # this listener is the single writer of its .session.
+                        new = payload.get("name", "")
+                        if new and self._inflight_token is not _NO_INFLIGHT:
+                            old = self.name
+                            self._accept_name(new, self._inflight_token)
+                            self._inflight_token = _NO_INFLIGHT
+                            if new != old:
+                                _write_session_state(self.ppid, self._state(token))
+                                _print_line(f"[inter-session] renamed {old!r} -> {new!r}")
+                    elif (op == "error" and payload.get("code") == shared.ErrorCode.NAME_TAKEN
+                          and self._inflight_token is not _NO_INFLIGHT):
+                        # Acknowledge the rejected request so it isn't retried
+                        # every tick; a new persisted request (even for the
+                        # same string) is a new token and will be tried.
+                        self._acked_token = self._inflight_token
+                        self._inflight_token = _NO_INFLIGHT
+                        _print_line(
+                            f"[inter-session] rename rejected: name_taken "
+                            f"(run /inter-session connect <other-name>)"
+                        )
                     elif op in ("peer_joined", "peer_left", "renamed"):
                         if self.verbose:
                             _print_line(f"[inter-session] {op}: {payload}")
@@ -345,12 +457,20 @@ class Client:
                             _print_line(f"[inter-session] {op}: {payload}")
             finally:
                 ping_task.cancel()
+                self._inflight_token = _NO_INFLIGHT   # reply can't arrive now
 
     async def _ping_loop(self, ws) -> None:
+        """Keepalive, plus name reconciliation: connect.py changes the
+        persisted name (and renames us on the server); we re-resolve here
+        and ask the server for the name we want. A same-name rename is a
+        no-op server-side, so this is idempotent and self-healing."""
         while not self._stop.is_set():
             try:
                 await asyncio.sleep(shared.PING_INTERVAL_S)
                 await ws.send(json.dumps({"op": "ping"}))
+                want = self._reconcile_request()
+                if want:
+                    await ws.send(json.dumps({"op": "rename", "name": want}))
             except (websockets.ConnectionClosed, asyncio.CancelledError):
                 return
 
@@ -408,24 +528,34 @@ def main() -> int:
         _print_line(f"[inter-session] invalid label {args.label!r}")
         return 1
 
-    # Plugin auto-start path: monitors.json doesn't pass --name (so the user
-    # doesn't have to set INTER_SESSION_NAME). Fall back to a name derived from
-    # the cwd basename so the listener doesn't show as `(unnamed)`.
-    final_name = args.name
-    auto_named = False
-    if not final_name:
-        final_name = shared.auto_name_from_cwd()
-        if final_name:
-            auto_named = True
-            _print_line(
-                f"[inter-session] no --name given; auto-named {final_name!r} "
-                f"from cwd (rename with /inter-session rename)"
-            )
+    # Plugin path: monitors.json passes no --name. Reuse the name persisted
+    # for this Claude Code session (connect.py / an earlier --name wrote it);
+    # first time in a session, derive one from the cwd basename so the
+    # listener doesn't show as `(unnamed)`.
+    cc_session_id = shared.resolve_cc_session_id()
+    if args.name and cc_session_id and not shared.read_persisted_name(cc_session_id):
+        # Seed only. A name persisted earlier (by connect.py) is the user's
+        # latest intent; a re-armed fallback monitor must not undo it.
+        try:
+            shared.write_persisted_name(cc_session_id, args.name)
+        except (OSError, ValueError):
+            pass
+    final_name, source = resolve_startup_name(args.name, cc_session_id, os.getcwd())
+    if source == "persisted" and final_name != args.name:
+        _print_line(
+            f"[inter-session] no --name given; using {final_name!r}, the name "
+            f"persisted for this Claude Code session"
+        )
+    elif source == "cwd":
+        _print_line(
+            f"[inter-session] no --name given; auto-named {final_name!r} from cwd "
+            f"(set a fixed name with /inter-session connect <name>)"
+        )
 
     client = Client(
-        host=args.host, port=args.port, name=final_name, label=args.label,
+        host=args.host, port=args.port, name=args.name, label=args.label,
         idle_shutdown_minutes=args.idle_shutdown_minutes,
-        verbose=args.verbose,
+        verbose=args.verbose, cc_session_id=cc_session_id,
     )
 
     loop = asyncio.new_event_loop()

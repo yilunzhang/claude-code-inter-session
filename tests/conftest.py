@@ -16,6 +16,10 @@ sys.path.insert(0, str(SKILL_DIR))
 # that would re-exec under ~/.claude/data/inter-session/venv if one
 # exists — that venv is for the user's runtime, not for tests.
 os.environ["INTER_SESSION_NO_REEXEC"] = "1"
+# Tests spawn clients with --name and read/write the persisted-name file
+# keyed by the CC session id; inheriting the id of the CC session that runs
+# the suite would make unrelated test clients share one file.
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
 
 
 @pytest.fixture

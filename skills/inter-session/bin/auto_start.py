@@ -6,8 +6,14 @@ relative to its own path (no env var needed); CLAUDE_PLUGIN_ROOT is
 honored as an override if set.
 
 Modes:
-  always                          start at every CC session open
-  on-skill-invoke:inter-session   start when /inter-session is first invoked
+  always                                        start at every CC session open
+  on-skill-invoke:inter-session:inter-session   start when the skill is first
+                                                invoked in a session
+
+The trigger names the plugin-namespaced skill (`<plugin>:<skill>`): CC
+matches it against the invoked command's own name, which for a plugin
+skill is `inter-session:inter-session`. The bare `inter-session` never
+matches, so the monitor would never arm.
 
 Changes take effect on `/reload-plugins` or the next CC session.
 """
@@ -22,7 +28,7 @@ import tempfile
 from pathlib import Path
 
 ALWAYS = "always"
-LAZY = "on-skill-invoke:inter-session"
+LAZY = "on-skill-invoke:inter-session:inter-session"
 MONITOR_NAME = "inter-session-client"
 
 
